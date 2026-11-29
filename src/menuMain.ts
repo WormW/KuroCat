@@ -1419,6 +1419,16 @@ async function bootstrap(): Promise<void> {
     }
     if (isWin7) {
       document.documentElement.classList.add('win7-ulw-mode');
+      try {
+        if (window.localStorage.getItem('kurocat_win7_webgl_unavailable') === '1') {
+          document.documentElement.classList.add('win7-webgl-unavailable');
+        }
+      } catch {
+        // ignore storage errors
+      }
+      await listen<boolean>('kuro-win7-webgl-unavailable', (ev) => {
+        document.documentElement.classList.toggle('win7-webgl-unavailable', Boolean(ev.payload));
+      });
     }
     syncUI();
     if (isMacPlatform()) {

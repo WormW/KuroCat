@@ -852,7 +852,8 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
         .unwrap_or_default();
 
     let script = format!(
-        "$desktop = [Environment]::GetFolderPath('Desktop'); \
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $desktop = [Environment]::GetFolderPath('Desktop'); \
          $lnk = Join-Path $desktop 'KuroCat.lnk'; \
          $ws = New-Object -ComObject WScript.Shell; \
          $s = $ws.CreateShortcut($lnk); \

@@ -3,6 +3,7 @@ dist/
 dist-web/
 src-tauri/target/
 src-tauri/target-win7/
+.win7-cache/
 *.exe
 *.msi
 *.log

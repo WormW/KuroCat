@@ -98,26 +98,55 @@ pub(crate) fn begin_handover_stage(app: AppHandle, stage_id: u64) -> Result<Stag
             }
             s.scale.clamp(0.2, 1.5)
         };
-        let dpi = win.scale_factor().map_err(|e| e.to_string())?;
-        let size = win.inner_size().map_err(|e| e.to_string())?;
-        let origin = win.inner_position().map_err(|e| e.to_string())?;
-        let monitor = win
-            .current_monitor()
-            .map_err(|e| e.to_string())?
-            .ok_or("No pet monitor")?;
-        let area = monitor.work_area();
-        let right = i64::from(area.position.x) + i64::from(area.size.width);
-        let extension = right_extension(
-            origin.x,
-            size.width,
-            right,
-            (470.0 * scale * dpi).round() as u32,
-        );
         #[cfg(windows)]
-        let extension = if crate::win_needs_win7_ulw() {
+        let is_win7_ulw = crate::win_needs_win7_ulw();
+        #[cfg(not(windows))]
+        let is_win7_ulw = false;
+
+        let dpi = {
+            #[cfg(windows)]
+            if is_win7_ulw {
+                crate::win7_monitor_scale_factor(app)
+            } else {
+                win.scale_factor().map_err(|e| e.to_string())?
+            }
+            #[cfg(not(windows))]
+            {
+                win.scale_factor().map_err(|e| e.to_string())?
+            }
+        };
+        let size = {
+            #[cfg(windows)]
+            if is_win7_ulw {
+                crate::win7_layered::get_rect()
+                    .map(|(_, _, w, h)| PhysicalSize::new(w.max(1) as u32, h.max(1) as u32))
+                    .unwrap_or(win.inner_size().map_err(|e| e.to_string())?)
+            } else {
+                win.inner_size().map_err(|e| e.to_string())?
+            }
+            #[cfg(not(windows))]
+            {
+                win.inner_size().map_err(|e| e.to_string())?
+            }
+        };
+        let extension = if is_win7_ulw {
+            // On Win7 ULW the main WebView2 is parked offscreen at (-16000, -16000), so calling
+            // `win.current_monitor()` would fail or resolve the wrong display; keep compact stage.
             0
         } else {
-            extension
+            let origin = win.inner_position().map_err(|e| e.to_string())?;
+            let monitor = win
+                .current_monitor()
+                .map_err(|e| e.to_string())?
+                .ok_or("No pet monitor")?;
+            let area = monitor.work_area();
+            let right = i64::from(area.position.x) + i64::from(area.size.width);
+            right_extension(
+                origin.x,
+                size.width,
+                right,
+                (470.0 * scale * dpi).round() as u32,
+            )
         };
         if extension != 0 {
             win.set_size(PhysicalSize::new(

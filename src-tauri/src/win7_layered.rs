@@ -4,6 +4,7 @@ use crate::AppState;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -12,17 +13,19 @@ use windows_sys::Win32::Graphics::Gdi::{
     HBITMAP, HDC, HGDIOBJ, RGBQUAD,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowRect, IsWindowVisible, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetCursor, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, GWL_EXSTYLE, HTCAPTION, HTCLIENT, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, MA_ACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetCursor, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS, GWL_EXSTYLE, HTCAPTION, HTCLIENT,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_ACTIVATE, MA_NOACTIVATE, MSG,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APP_PRESENT: u32 = WM_APP + 1;
@@ -33,6 +36,11 @@ const WM_APP_SET_CLICK_THROUGH: u32 = WM_APP + 5;
 const WM_APP_REASSERT_TOPMOST: u32 = WM_APP + 6;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 7;
 const WM_APP_SET_OPACITY: u32 = WM_APP + 8;
+const WM_APP_FALLBACK_DRAG: u32 = WM_APP + 9;
+
+const TIMER_DRAG_HOLD: usize = 1;
+const WIN7_TAP_DRAG_THRESHOLD_PX: f64 = 6.0;
+const WIN7_TAP_MAX_MS: u32 = 320;
 
 struct PendingFrame {
     width: u32,
@@ -47,6 +55,7 @@ struct Win7LayeredHub {
     always_on_top: AtomicBool,
     click_through: AtomicBool,
     over_cat: AtomicBool,
+    over_key: AtomicBool,
     dragging: AtomicBool,
     overlay_active: AtomicBool,
     opacity_alpha: AtomicU8,
@@ -66,6 +75,7 @@ fn hub() -> &'static Win7LayeredHub {
         always_on_top: AtomicBool::new(true),
         click_through: AtomicBool::new(false),
         over_cat: AtomicBool::new(false),
+        over_key: AtomicBool::new(false),
         dragging: AtomicBool::new(false),
         overlay_active: AtomicBool::new(false),
         opacity_alpha: AtomicU8::new(255),
@@ -316,10 +326,68 @@ fn present_latest_on_thread(hwnd: HWND) {
     }
 }
 
+#[derive(Default)]
+struct UlwPointerState {
+    lbtn_down: bool,
+    treat_squeezing: bool,
+    down_client_x: i32,
+    down_client_y: i32,
+    down_screen_x: i32,
+    down_screen_y: i32,
+    last_client_x: i32,
+    last_client_y: i32,
+    down_at: Option<Instant>,
+    last_treat_emit_at: Option<Instant>,
+}
+
+thread_local! {
+    static POINTER_STATE: RefCell<UlwPointerState> = RefCell::new(UlwPointerState::default());
+}
+
+pub(crate) fn is_win7_tap_gesture(dx: i32, dy: i32, elapsed: Duration) -> bool {
+    let dist = (dx as f64).hypot(dy as f64);
+    dist < WIN7_TAP_DRAG_THRESHOLD_PX && elapsed <= Duration::from_millis(WIN7_TAP_MAX_MS as u64)
+}
+
+fn app_interaction_modes(app: &AppHandle) -> (bool, bool) {
+    let state = app.state::<AppState>();
+    let is_treat = state.treat_active.load(Ordering::Relaxed);
+    let has_tail_picker = state.tail_picker_bounds.lock().unwrap().is_some();
+    (is_treat, has_tail_picker)
+}
+
+fn resolve_scale_factor(app: &AppHandle) -> f64 {
+    crate::win7_monitor_scale_factor(app).max(0.5)
+}
+
+fn begin_win7_drag(hwnd: HWND, down_screen: (i32, i32)) {
+    let app_opt = hub().app.lock().unwrap().clone();
+    let Some(app) = app_opt else {
+        return;
+    };
+    let hwnd_raw = hwnd as isize;
+    std::thread::spawn(move || {
+        let handled = crate::run_windows_native_drag(app.clone(), Some(down_screen));
+        if !handled
+            && !app.state::<AppState>().dragging.load(Ordering::Acquire)
+            && hwnd_raw != 0
+        {
+            unsafe {
+                let _ = PostMessageW(hwnd_raw as HWND, WM_APP_FALLBACK_DRAG, 0, 0);
+            }
+        }
+    });
+}
+
 fn is_interactive_now() -> bool {
     let h = hub();
     if let Some(app) = h.app.lock().unwrap().as_ref() {
         let state = app.state::<AppState>();
+        if state.treat_active.load(Ordering::Relaxed)
+            || state.tail_picker_bounds.lock().unwrap().is_some()
+        {
+            return true;
+        }
         let locked = state.settings.lock().unwrap().click_through_locked;
         if locked && !crate::input_hook::is_alt_pressed() {
             return false;
@@ -456,10 +524,34 @@ unsafe extern "system" fn ulw_wnd_proc(
             present_latest_on_thread(hwnd);
             0
         }
+        WM_APP_FALLBACK_DRAG => {
+            if !is_interactive_now() {
+                return 0;
+            }
+            let app_opt = hub().app.lock().unwrap().clone();
+            if let Some(ref app) = app_opt {
+                app.state::<AppState>()
+                    .dragging
+                    .store(true, Ordering::Relaxed);
+                let _ = app.emit("kuro-native-drag", true);
+            }
+            hub().dragging.store(true, Ordering::Relaxed);
+            let _ = ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
+            hub().dragging.store(false, Ordering::Relaxed);
+            if let Some(ref app) = app_opt {
+                app.state::<AppState>()
+                    .dragging
+                    .store(false, Ordering::Relaxed);
+                let _ = app.emit("kuro-native-drag", false);
+            }
+            persist_hwnd_position(hwnd);
+            0
+        }
         WM_MOUSEACTIVATE => {
             // Only activate on right-click so opening #context-menu grants clean foreground focus
             // (allowing Esc and click-outside blur to dismiss the menu reliably on Win7); left-click
-            // dragging never steals focus from editors or games.
+            // dragging and tapping never steal focus from editors or games.
             let mouse_msg = ((lparam >> 16) & 0xffff) as u32;
             if mouse_msg == WM_RBUTTONDOWN {
                 MA_ACTIVATE as LRESULT
@@ -469,7 +561,19 @@ unsafe extern "system" fn ulw_wnd_proc(
         }
         WM_SETCURSOR => {
             if (lparam & 0xffff) == HTCLIENT as isize {
-                let want_hand = hub().over_cat.load(Ordering::Relaxed)
+                let special_interactive = hub()
+                    .app
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|app| {
+                        let (is_treat, has_tail) = app_interaction_modes(app);
+                        is_treat || has_tail
+                    })
+                    .unwrap_or(false);
+                let want_hand = (special_interactive
+                    || hub().over_cat.load(Ordering::Relaxed)
+                    || hub().over_key.load(Ordering::Relaxed))
                     && !hub().click_through.load(Ordering::Relaxed);
                 let cursor_id = if want_hand { IDC_HAND } else { IDC_ARROW };
                 let hcur = LoadCursorW(std::ptr::null_mut(), cursor_id);
@@ -481,26 +585,237 @@ unsafe extern "system" fn ulw_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
+            let px = (lparam & 0xffff) as i16 as i32;
+            let py = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let app_opt = hub().app.lock().unwrap().clone();
+            let Some(app) = app_opt else {
+                return 0;
+            };
+            let (is_treat, has_tail_picker) = app_interaction_modes(&app);
+            let sf = resolve_scale_factor(&app);
+
+            if is_treat {
+                let _ = KillTimer(hwnd, TIMER_DRAG_HOLD);
+                POINTER_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    st.lbtn_down = false;
+                    st.treat_squeezing = true;
+                    st.last_client_x = px;
+                    st.last_client_y = py;
+                    st.last_treat_emit_at = Some(Instant::now());
+                });
+                let _ = SetCapture(hwnd);
+                let _ = app.emit(
+                    "kuro-win7-treat-pointer",
+                    serde_json::json!({
+                        "clientX": (px as f64) / sf,
+                        "clientY": (py as f64) / sf,
+                        "pressed": true,
+                    }),
+                );
+                return 0;
+            }
+
+            if has_tail_picker {
+                let _ = app.emit(
+                    "kuro-win7-tail-picker-click",
+                    serde_json::json!({
+                        "clientX": (px as f64) / sf,
+                        "clientY": (py as f64) / sf,
+                    }),
+                );
+                return 0;
+            }
+
             if !is_interactive_now() {
                 return 0;
             }
-            let app_opt = hub().app.lock().unwrap().clone();
-            if let Some(ref app) = app_opt {
-                let _ = app.emit("kuro-win7-close-menu", ());
-                app.state::<AppState>()
-                    .dragging
-                    .store(true, Ordering::Relaxed);
+            let _ = app.emit("kuro-win7-close-menu", ());
+
+            let mut screen_pt = POINT { x: 0, y: 0 };
+            let (sx, sy) = if GetCursorPos(&mut screen_pt) != 0 {
+                (screen_pt.x, screen_pt.y)
+            } else if let Some((wx, wy, _, _)) = get_rect() {
+                (wx + px, wy + py)
+            } else {
+                (px, py)
+            };
+
+            POINTER_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.lbtn_down = true;
+                st.treat_squeezing = false;
+                st.down_client_x = px;
+                st.down_client_y = py;
+                st.down_screen_x = sx;
+                st.down_screen_y = sy;
+                st.last_client_x = px;
+                st.last_client_y = py;
+                st.down_at = Some(Instant::now());
+            });
+            let _ = SetCapture(hwnd);
+            let _ = SetTimer(hwnd, TIMER_DRAG_HOLD, WIN7_TAP_MAX_MS, None);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let px = (lparam & 0xffff) as i16 as i32;
+            let py = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut emit_treat = false;
+            let mut start_drag_screen: Option<(i32, i32)> = None;
+
+            POINTER_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.last_client_x = px;
+                st.last_client_y = py;
+                if st.treat_squeezing {
+                    let now = Instant::now();
+                    let due = st
+                        .last_treat_emit_at
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(16))
+                        .unwrap_or(true);
+                    if due {
+                        st.last_treat_emit_at = Some(now);
+                        emit_treat = true;
+                    }
+                } else if st.lbtn_down {
+                    let dist = ((px - st.down_client_x) as f64).hypot((py - st.down_client_y) as f64);
+                    if dist >= WIN7_TAP_DRAG_THRESHOLD_PX {
+                        st.lbtn_down = false;
+                        st.down_at = None;
+                        start_drag_screen = Some((st.down_screen_x, st.down_screen_y));
+                    }
+                }
+            });
+
+            if emit_treat {
+                if let Some(app) = hub().app.lock().unwrap().clone() {
+                    let sf = resolve_scale_factor(&app);
+                    let _ = app.emit(
+                        "kuro-win7-treat-pointer",
+                        serde_json::json!({
+                            "clientX": (px as f64) / sf,
+                            "clientY": (py as f64) / sf,
+                            "pressed": true,
+                        }),
+                    );
+                }
+            } else if let Some(down_screen) = start_drag_screen {
+                let _ = KillTimer(hwnd, TIMER_DRAG_HOLD);
+                let _ = ReleaseCapture();
+                begin_win7_drag(hwnd, down_screen);
             }
-            hub().dragging.store(true, Ordering::Relaxed);
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_DRAG_HOLD {
+                let _ = KillTimer(hwnd, TIMER_DRAG_HOLD);
+                let down_screen = POINTER_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    if st.lbtn_down {
+                        st.lbtn_down = false;
+                        st.down_at = None;
+                        Some((st.down_screen_x, st.down_screen_y))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(screen_pt) = down_screen {
+                    let _ = ReleaseCapture();
+                    if crate::input_hook::win_async_primary_button_down()
+                        || crate::input_hook::win_hook_left_button_down()
+                    {
+                        begin_win7_drag(hwnd, screen_pt);
+                    }
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let px = (lparam & 0xffff) as i16 as i32;
+            let py = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let _ = KillTimer(hwnd, TIMER_DRAG_HOLD);
+
+            let (was_treat, tap_client) = POINTER_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                if st.treat_squeezing {
+                    st.treat_squeezing = false;
+                    return (true, None);
+                }
+                if st.lbtn_down {
+                    st.lbtn_down = false;
+                    let elapsed = st.down_at.take().map(|t| t.elapsed()).unwrap_or(Duration::MAX);
+                    if is_win7_tap_gesture(px - st.down_client_x, py - st.down_client_y, elapsed) {
+                        return (false, Some((st.down_client_x, st.down_client_y)));
+                    }
+                }
+                (false, None)
+            });
+
             let _ = ReleaseCapture();
-            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
-            hub().dragging.store(false, Ordering::Relaxed);
-            if let Some(ref app) = app_opt {
-                app.state::<AppState>()
-                    .dragging
-                    .store(false, Ordering::Relaxed);
+            if was_treat {
+                if let Some(app) = hub().app.lock().unwrap().clone() {
+                    let sf = resolve_scale_factor(&app);
+                    let _ = app.emit(
+                        "kuro-win7-treat-pointer",
+                        serde_json::json!({
+                            "clientX": (px as f64) / sf,
+                            "clientY": (py as f64) / sf,
+                            "pressed": false,
+                        }),
+                    );
+                }
+            } else if let Some((dx, dy)) = tap_client {
+                if let Some(app) = hub().app.lock().unwrap().clone() {
+                    let sf = resolve_scale_factor(&app);
+                    let _ = app.emit(
+                        "kuro-native-tap",
+                        serde_json::json!({
+                            "clientX": (dx as f64) / sf,
+                            "clientY": (dy as f64) / sf,
+                        }),
+                    );
+                }
             }
-            persist_hwnd_position(hwnd);
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            if !is_interactive_now() {
+                return 0;
+            }
+            if let Some(app) = hub().app.lock().unwrap().clone() {
+                let (is_treat, has_tail_picker) = app_interaction_modes(&app);
+                if !is_treat && !has_tail_picker {
+                    let _ = app.emit("kuro-win7-dblclick", ());
+                }
+            }
+            0
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let _ = KillTimer(hwnd, TIMER_DRAG_HOLD);
+            let ended_treat = POINTER_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.lbtn_down = false;
+                st.down_at = None;
+                if st.treat_squeezing {
+                    st.treat_squeezing = false;
+                    Some((st.last_client_x, st.last_client_y))
+                } else {
+                    None
+                }
+            });
+            if let Some((lx, ly)) = ended_treat {
+                if let Some(app) = hub().app.lock().unwrap().clone() {
+                    let sf = resolve_scale_factor(&app);
+                    let _ = app.emit(
+                        "kuro-win7-treat-pointer",
+                        serde_json::json!({
+                            "clientX": (lx as f64) / sf,
+                            "clientY": (ly as f64) / sf,
+                            "pressed": false,
+                        }),
+                    );
+                }
+            }
             0
         }
         WM_ENTERSIZEMOVE => {
@@ -515,18 +830,22 @@ unsafe extern "system" fn ulw_wnd_proc(
         WM_NCLBUTTONDBLCLK => 0,
         WM_RBUTTONDOWN => 0,
         WM_RBUTTONUP => {
-            if !is_interactive_now() {
-                return 0;
-            }
             let px = (lparam & 0xffff) as i16 as f64;
             let py = ((lparam >> 16) & 0xffff) as i16 as f64;
             let app_opt = hub().app.lock().unwrap().clone();
             if let Some(app) = app_opt {
-                let sf = app
-                    .get_webview_window("main")
-                    .and_then(|w| w.scale_factor().ok())
-                    .unwrap_or(1.0)
-                    .max(0.5);
+                let (is_treat, has_tail_picker) = app_interaction_modes(&app);
+                if is_treat {
+                    let _ = app.emit("kuro-win7-treat-cancel", ());
+                    return 0;
+                }
+                if !is_interactive_now() {
+                    return 0;
+                }
+                if has_tail_picker {
+                    let _ = app.emit("kuro-win7-close-tail-picker", ());
+                }
+                let sf = resolve_scale_factor(&app);
                 let _ = app.emit(
                     "kuro-win7-contextmenu",
                     serde_json::json!({
@@ -538,10 +857,13 @@ unsafe extern "system" fn ulw_wnd_proc(
             0
         }
         WM_CLOSE => {
+            let _ = KillTimer(hwnd, TIMER_DRAG_HOLD);
             let _ = DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_DRAG_HOLD);
+            POINTER_STATE.with(|cell| *cell.borrow_mut() = UlwPointerState::default());
             PRESENTER.with(|cell| cell.borrow_mut().release());
             hub().hwnd.store(0, Ordering::Release);
             PostQuitMessage(0);
@@ -575,7 +897,7 @@ pub fn init(app: AppHandle, x: i32, y: i32, w: u32, h: u32, always_on_top: bool)
                 let hinst = GetModuleHandleW(std::ptr::null());
                 let wc = WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    style: 0,
+                    style: CS_DBLCLKS,
                     lpfnWndProc: Some(ulw_wnd_proc),
                     cbClsExtra: 0,
                     cbWndExtra: 0,
@@ -728,6 +1050,10 @@ pub fn set_over_cat(over: bool) {
     hub().over_cat.store(over, Ordering::Relaxed);
 }
 
+pub fn set_over_key(over: bool) {
+    hub().over_key.store(over, Ordering::Relaxed);
+}
+
 pub fn set_overlay_active(active: bool) {
     hub().overlay_active.store(active, Ordering::Relaxed);
 }
@@ -878,5 +1204,13 @@ mod tests {
             presenter.release();
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn classifies_win7_tap_vs_drag_gestures_accurately() {
+        assert!(is_win7_tap_gesture(0, 0, Duration::from_millis(80)));
+        assert!(is_win7_tap_gesture(3, 4, Duration::from_millis(320))); // dist=5.0 < 6.0
+        assert!(!is_win7_tap_gesture(6, 0, Duration::from_millis(50))); // dist=6.0 -> drag
+        assert!(!is_win7_tap_gesture(1, 1, Duration::from_millis(321))); // hold > 320ms -> drag
     }
 }

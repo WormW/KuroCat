@@ -2,8 +2,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=KUROCAT_YY_THUNKS_OBJ");
     println!("cargo:rerun-if-env-changed=KUROCAT_VC_LTL_LIB");
     println!("cargo:rerun-if-env-changed=KUROCAT_WIN7_OLE32_SHIM_OBJ");
+    println!("cargo:rerun-if-changed=win7/combase_ole32_shim.c");
+    println!("cargo:rerun-if-changed=win7/combase_ole32_shim_x86.asm");
     #[cfg(feature = "win7")]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
         if let Ok(vc_ltl) = std::env::var("KUROCAT_VC_LTL_LIB") {
             let trimmed = vc_ltl.trim();
             if !trimmed.is_empty() {
@@ -22,8 +25,10 @@ fn main() {
             let trimmed = obj.trim();
             if !trimmed.is_empty() {
                 println!("cargo:rustc-link-arg-bin=KuroCat={}", trimmed);
-                println!("cargo:rustc-link-arg-bin=KuroCat=/SUBSYSTEM:WINDOWS,6.01");
             }
+        }
+        if is_msvc {
+            println!("cargo:rustc-link-arg-bin=KuroCat=/SUBSYSTEM:WINDOWS,6.01");
         }
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

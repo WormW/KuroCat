@@ -1496,9 +1496,77 @@ fn linux_window_client_rect(win: &tauri::WebviewWindow) -> Option<(i32, i32, u32
     Some((pos.x, pos.y, size.width, size.height))
 }
 
+#[cfg(any(windows, test))]
+fn select_monitor_index_for_rect(
+    monitors: &[(i32, i32, i32, i32)],
+    rect: (i32, i32, i32, i32),
+) -> Option<usize> {
+    let (rx, ry, rw, rh) = rect;
+    let rw = rw.max(1);
+    let rh = rh.max(1);
+    let cx = rx + rw / 2;
+    let cy = ry + rh / 2;
+
+    if let Some(idx) = monitors.iter().position(|&(mx, my, mw, mh)| {
+        mw > 0 && mh > 0 && cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
+    }) {
+        return Some(idx);
+    }
+
+    let r_right = i64::from(rx) + i64::from(rw);
+    let r_bottom = i64::from(ry) + i64::from(rh);
+    let mut best: Option<(usize, i64)> = None;
+    for (idx, &(mx, my, mw, mh)) in monitors.iter().enumerate() {
+        if mw <= 0 || mh <= 0 {
+            continue;
+        }
+        let ov_w = (r_right.min(i64::from(mx) + i64::from(mw)) - i64::from(rx).max(i64::from(mx)))
+            .max(0);
+        let ov_h = (r_bottom.min(i64::from(my) + i64::from(mh)) - i64::from(ry).max(i64::from(my)))
+            .max(0);
+        let area = ov_w * ov_h;
+        if area > 0 && best.map_or(true, |(_, best_area)| area > best_area) {
+            best = Some((idx, area));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+#[cfg(windows)]
+fn win_monitor_for_physical_rect(
+    win: &tauri::WebviewWindow,
+    rect: (i32, i32, i32, i32),
+) -> Option<tauri::Monitor> {
+    let monitors = win.available_monitors().ok()?;
+    let rects: Vec<(i32, i32, i32, i32)> = monitors
+        .iter()
+        .map(|m| {
+            let p = m.position();
+            let s = m.size();
+            (p.x, p.y, s.width as i32, s.height as i32)
+        })
+        .collect();
+    let idx = select_monitor_index_for_rect(&rects, rect)?;
+    monitors.into_iter().nth(idx)
+}
+
+#[cfg(windows)]
+pub(crate) fn win7_monitor_scale_factor(app: &AppHandle) -> f64 {
+    let Some(main_win) = app.get_webview_window("main") else {
+        return 1.0;
+    };
+    if let Some(rect) = win7_layered::get_rect() {
+        if let Some(mon) = win_monitor_for_physical_rect(&main_win, rect) {
+            return mon.scale_factor().max(0.5);
+        }
+    }
+    main_win.scale_factor().unwrap_or(1.0).max(0.5)
+}
+
 fn current_pet_rect_and_monitor(app: &AppHandle) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32), f64)> {
     let main_win = app.get_webview_window("main")?;
-    let sf = main_win.scale_factor().unwrap_or(1.0);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut sf = main_win.scale_factor().unwrap_or(1.0);
 
     #[cfg(windows)]
     let pet_rect = if win_needs_win7_ulw() {
@@ -1519,17 +1587,38 @@ fn current_pet_rect_and_monitor(app: &AppHandle) -> Option<((i32, i32, i32, i32)
     };
 
     let (px, py, pw, ph) = pet_rect?;
+
+    #[cfg(windows)]
+    let monitor = if win_needs_win7_ulw() {
+        win_monitor_for_physical_rect(&main_win, (px, py, pw, ph))
+            .or_else(|| main_win.primary_monitor().ok().flatten())
+    } else {
+        main_win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| main_win.primary_monitor().ok().flatten())
+    };
+    #[cfg(not(windows))]
+    let monitor = main_win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| main_win.primary_monitor().ok().flatten());
+
+    #[cfg(windows)]
+    if win_needs_win7_ulw() {
+        if let Some(ref mon) = monitor {
+            sf = mon.scale_factor().max(0.5);
+        }
+    }
+
     let pet_rect = (
         px,
         py,
         handover_stage::hit_width(app, sf, f64::from(pw)).round() as i32,
         ph,
     );
-    let monitor = main_win
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| main_win.primary_monitor().ok().flatten());
 
     let work_area = if let Some(mon) = monitor {
         let mp = mon.position();
@@ -1912,7 +2001,7 @@ impl Drop for WinDragGuard {
 /// - Also callable directly from `start_hit_test_loop` (`initial_cursor = Some(...)`) as an
 ///   unfocused/swallowed-mousedown safety net identical to macOS (#59).
 #[cfg(windows)]
-fn run_windows_native_drag(app: AppHandle, initial_cursor: Option<(i32, i32)>) -> bool {
+pub(crate) fn run_windows_native_drag(app: AppHandle, initial_cursor: Option<(i32, i32)>) -> bool {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetSystemMetrics, SetWindowPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -3956,8 +4045,7 @@ fn win_is_true_fullscreen_app(
         SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, GWL_STYLE,
-        WS_CAPTION,
+        GetWindowRect, GetWindowThreadProcessId, IsZoomed, GWL_STYLE, WS_CAPTION,
     };
 
     #[link(name = "dwmapi")]
@@ -4021,7 +4109,7 @@ fn win_is_true_fullscreen_app(
             return false;
         }
 
-        let style = GetWindowLongPtrW(fg_hwnd, GWL_STYLE) as isize;
+        let style = win_get_window_long_ptr_w(fg_hwnd, GWL_STYLE);
         let has_caption = (style & (WS_CAPTION as isize)) == (WS_CAPTION as isize);
         let is_maximized_with_caption = IsZoomed(fg_hwnd) != 0 && has_caption;
 
@@ -6033,6 +6121,16 @@ fn is_win7_ulw_mode() -> bool {
 }
 
 #[tauri::command]
+fn win7_set_over_key(over: bool) {
+    #[cfg(windows)]
+    if win_needs_win7_ulw() {
+        win7_layered::set_over_key(over);
+    }
+    #[cfg(not(windows))]
+    let _ = over;
+}
+
+#[tauri::command]
 fn win7_present_frame(request: tauri::ipc::Request<'_>) {
     #[cfg(windows)]
     {
@@ -7199,6 +7297,7 @@ pub fn run() {
             wait_linux_drag_end,
             set_update_banner_open,
             is_win7_ulw_mode,
+            win7_set_over_key,
             win7_present_frame,
             win7_sync_overlay,
             save_window_pos,
@@ -8201,5 +8300,39 @@ mod side_menu_layout_tests {
         cache.store_full(true, 2.0, 10, 20, 400, 400, t0);
         cache.invalidate();
         assert!(cache.get_fresh(t0, ttl).is_none());
+    }
+
+    #[test]
+    fn select_monitor_index_for_rect_resolves_secondary_and_edge_peeking_windows() {
+        let monitors = [
+            (0, 0, 1920, 1080),
+            (1920, 0, 2560, 1440),
+            (-1920, 0, 1920, 1080),
+        ];
+        // Center on primary
+        assert_eq!(
+            super::select_monitor_index_for_rect(&monitors, (1400, 600, 420, 440)),
+            Some(0)
+        );
+        // Center on right secondary display (crucial on Win7 ULW where main WebView2 is parked offscreen)
+        assert_eq!(
+            super::select_monitor_index_for_rect(&monitors, (2800, 900, 420, 440)),
+            Some(1)
+        );
+        // Center on left secondary display
+        assert_eq!(
+            super::select_monitor_index_for_rect(&monitors, (-600, 500, 420, 440)),
+            Some(2)
+        );
+        // Edge-peeking pet whose center is slightly beyond right edge of monitor 1 still picks monitor 1 via overlap
+        assert_eq!(
+            super::select_monitor_index_for_rect(&monitors, (4320, 400, 420, 440)),
+            Some(1)
+        );
+        // Completely offscreen parked WebView2 returns None
+        assert_eq!(
+            super::select_monitor_index_for_rect(&monitors, (-16000, -16000, 420, 440)),
+            None
+        );
     }
 }

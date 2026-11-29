@@ -14,6 +14,10 @@ on:
         description: 'Only build macOS Universal (10.15+) packages'
         type: boolean
         default: false
+      win7_only:
+        description: 'Only build Windows 7 SP1 (x64 + x86) compatibility packages'
+        type: boolean
+        default: false
       release_tag:
         description: 'Optional tag label for artifact naming (e.g. v4.7.0)'
         type: string
@@ -24,7 +28,7 @@ permissions:
 
 jobs:
   build-windows:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.linux_only || inputs.macos_only)) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.linux_only || inputs.macos_only || inputs.win7_only)) }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -75,8 +79,117 @@ jobs:
           files: |
             KuroCat-*-x64-setup.exe
 
+  build-win7:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.linux_only || inputs.macos_only)) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: x86
+            target: i686-pc-windows-msvc
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: win7-${{ matrix.arch }}
+
+      - name: Cache YY-Thunks & VC-LTL
+        uses: actions/cache@v4
+        with:
+          path: |
+            .win7-cache/yy-thunks
+            .win7-cache/vc-ltl
+          key: win7-compat-tools-v1
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare optional WebView2 109 Fixed Version bundle
+        shell: pwsh
+        env:
+          WV2_URL_X64: ${{ vars.WIN7_WEBVIEW2_X64_CAB_URL }}
+          WV2_URL_X86: ${{ vars.WIN7_WEBVIEW2_X86_CAB_URL }}
+        run: |
+          $arch = "${{ matrix.arch }}"
+          $url = if ($arch -eq "x64") { $env:WV2_URL_X64 } else { $env:WV2_URL_X86 }
+          if (-not $url) {
+            Write-Host "No WIN7_WEBVIEW2_${arch}_CAB_URL variable configured; building standalone Win7 executable (portable ZIP skipped)."
+            exit 0
+          }
+          $wv2Root = Join-Path (Get-Location) ".win7-cache\wv2-$arch"
+          New-Item -ItemType Directory -Force -Path $wv2Root | Out-Null
+          $pkg = Join-Path $wv2Root "wv2.pkg"
+          Invoke-WebRequest -Uri $url -OutFile $pkg
+          if ($url -match "\.zip(\?|$)") {
+            Expand-Archive -Path $pkg -DestinationPath $wv2Root -Force
+          } else {
+            & expand.exe "$pkg" -F:* "$wv2Root" | Out-Null
+          }
+          Remove-Item -Force $pkg -ErrorAction SilentlyContinue
+          $exe = Get-ChildItem -Path $wv2Root -Recurse -File -Filter "msedgewebview2.exe" | Select-Object -First 1
+          if ($exe) {
+            "WV2_DIR=$($exe.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Prepared WebView2 109 runtime at $($exe.DirectoryName)"
+          }
+
+      - name: Build, PE-audit & package Win7 (${{ matrix.arch }})
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ inputs.release_tag }}"
+          if (-not $tag) {
+            if ($env:GITHUB_REF_NAME -match '^v') {
+              $tag = $env:GITHUB_REF_NAME
+            } else {
+              $tag = "v" + (node -p "require('./package.json').version")
+            }
+          }
+          $ver = $tag.TrimStart('v', 'V')
+          $argsList = @("-File", "scripts/build-win7.ps1", "-Arch", "${{ matrix.arch }}", "-Version", $ver, "-OutDir", ".")
+          if ($env:WV2_DIR) {
+            $argsList += @("-WebView2Dir", $env:WV2_DIR)
+          }
+          & pwsh @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Win7 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kurocat-win7-${{ matrix.arch }}
+          path: |
+            KuroCat-*-win7-${{ matrix.arch }}.exe
+            KuroCat-*-win7-${{ matrix.arch }}-portable.zip
+
+      - name: Publish Win7 assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: |
+            KuroCat-*-win7-${{ matrix.arch }}.exe
+            KuroCat-*-win7-${{ matrix.arch }}-portable.zip
+
   build-macos:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.linux_only) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.linux_only || inputs.win7_only)) }}
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -158,7 +271,7 @@ jobs:
             KuroCat-*-macos-universal.app.tar.gz
 
   build-linux:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.macos_only) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.macos_only || inputs.win7_only)) }}
     strategy:
       fail-fast: false
       matrix:

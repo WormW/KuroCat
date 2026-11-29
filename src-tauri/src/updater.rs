@@ -172,7 +172,16 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
             .iter()
             .find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.contains("win7") && n.contains("x64") && n.ends_with(".zip")
+                n.contains("win7")
+                    && n.contains("x64")
+                    && n.ends_with(".exe")
+                    && !n.ends_with("-setup.exe")
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.contains("win7") && n.contains("x64") && n.ends_with(".zip")
+                })
             })
             .or_else(|| {
                 assets.iter().find(|a| {
@@ -180,10 +189,21 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
                     n.contains("win7") && !n.contains("x86") && n.ends_with(".zip")
                 })
             }),
-        "windows-win7-x86" => assets.iter().find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            n.contains("win7") && n.contains("x86") && n.ends_with(".zip")
-        }),
+        "windows-win7-x86" => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.contains("win7")
+                    && n.contains("x86")
+                    && n.ends_with(".exe")
+                    && !n.ends_with("-setup.exe")
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.contains("win7") && n.contains("x86") && n.ends_with(".zip")
+                })
+            }),
         "macos-app" => assets
             .iter()
             .find(|a| a.name.to_ascii_lowercase().ends_with("-macos-universal.app.tar.gz"))
@@ -855,20 +875,26 @@ fn spawn_detached_windows<S: AsRef<std::ffi::OsStr>>(
 
 #[cfg(windows)]
 fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String> {
-    if info.install_kind == "windows-win7"
-        || info.install_kind == "windows-win7-x86"
-        || info
-            .asset_name
-            .as_deref()
-            .map(|n| n.to_ascii_lowercase().ends_with(".zip"))
-            .unwrap_or(false)
-    {
+    let is_win7 = info.install_kind == "windows-win7" || info.install_kind == "windows-win7-x86";
+    let asset_lower = info
+        .asset_name
+        .as_deref()
+        .map(|n| n.to_ascii_lowercase())
+        .unwrap_or_default();
+    let can_atomic_exe_update =
+        asset_lower.ends_with(".exe") && (!is_win7 || !asset_lower.ends_with("-setup.exe"));
+
+    if !can_atomic_exe_update {
         let target_url = info.download_url.as_deref().unwrap_or(&info.release_url);
         open_url_in_browser(target_url);
         emit_progress(
             app,
             "up_to_date",
-            format!("已在浏览器打开 v{} Win7 兼容整合包下载页", info.latest_version),
+            if is_win7 {
+                format!("已在浏览器打开 v{} Win7 兼容整合包下载页", info.latest_version)
+            } else {
+                format!("已在浏览器打开 v{} 下载页", info.latest_version)
+            },
             Some(info.clone()),
         );
         return Ok(());
@@ -1309,6 +1335,44 @@ mod tests {
         assert_eq!(
             select_asset(&assets, "windows-win7-x86").map(|a| a.name.as_str()),
             Some("KuroCat-v5.1.3-win7-x86-portable.zip")
+        );
+    }
+
+    #[test]
+    fn select_asset_prefers_lightweight_win7_exe_for_in_app_update() {
+        let assets = vec![
+            GhAsset {
+                name: "KuroCat-v5.1.6-win7-x64-portable.zip".to_string(),
+                browser_download_url: "https://example.com/KuroCat-v5.1.6-win7-x64-portable.zip".to_string(),
+                size: Some(187_000_000),
+                digest: None,
+            },
+            GhAsset {
+                name: "KuroCat-v5.1.6-win7-x64.exe".to_string(),
+                browser_download_url: "https://example.com/KuroCat-v5.1.6-win7-x64.exe".to_string(),
+                size: Some(3_100_000),
+                digest: None,
+            },
+            GhAsset {
+                name: "KuroCat-v5.1.6-win7-x86-portable.zip".to_string(),
+                browser_download_url: "https://example.com/KuroCat-v5.1.6-win7-x86-portable.zip".to_string(),
+                size: Some(168_000_000),
+                digest: None,
+            },
+            GhAsset {
+                name: "KuroCat-v5.1.6-win7-x86.exe".to_string(),
+                browser_download_url: "https://example.com/KuroCat-v5.1.6-win7-x86.exe".to_string(),
+                size: Some(2_900_000),
+                digest: None,
+            },
+        ];
+        assert_eq!(
+            select_asset(&assets, "windows-win7").map(|a| a.name.as_str()),
+            Some("KuroCat-v5.1.6-win7-x64.exe")
+        );
+        assert_eq!(
+            select_asset(&assets, "windows-win7-x86").map(|a| a.name.as_str()),
+            Some("KuroCat-v5.1.6-win7-x86.exe")
         );
     }
 

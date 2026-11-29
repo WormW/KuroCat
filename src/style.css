@@ -170,8 +170,8 @@ html.win7-ulw-mode .treat-hud-pill {
   margin-top: 5px;
 }
 
-html.win7-ulw-mode #render-mode-row,
-html.win7-ulw-mode #collar-row {
+html.win7-webgl-unavailable #render-mode-row,
+html.win7-webgl-unavailable #collar-row {
   display: none !important;
 }
 
@@ -2577,7 +2577,7 @@ html.win7-ulw-mode .floating-side-menu.scheme-a-menu {
   border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-html.win7-ulw-mode .scheme-a-menu #render-mode-row,
-html.win7-ulw-mode .scheme-a-menu #collar-row {
+html.win7-webgl-unavailable .scheme-a-menu #render-mode-row,
+html.win7-webgl-unavailable .scheme-a-menu #collar-row {
   display: none !important;
 }

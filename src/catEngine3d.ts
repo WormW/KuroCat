@@ -1349,6 +1349,7 @@ export class KuroCatEngine3D {
   public onDeepSleep: (() => void) | null = null;
   public onInteractionSync: ((ev: PetInteractionEvent) => void) | null = null;
   public onTreatUpdate: ((status: TreatStatusSnapshot) => void) | null = null;
+  public onAfterRender: (() => void) | null = null;
 
   // Interactive "喂猫条" (Churu squeeze-tube treat) 3D prop & 5-phase state machine
   private treatGroup = new THREE.Group();
@@ -2728,11 +2729,17 @@ export class KuroCatEngine3D {
       this.camera.updateProjectionMatrix();
     }
     this.lastCamKey = '';
-    if (g && !this.disposed) this.renderer.render(this.scene, this.camera);
+    if (g && !this.disposed) {
+      this.renderer.render(this.scene, this.camera);
+      this.onAfterRender?.();
+    }
   }
 
   public renderSnapshot(): void {
-    if (!this.disposed && !this.isContextLost()) this.renderer.render(this.scene, this.camera);
+    if (!this.disposed && !this.isContextLost()) {
+      this.renderer.render(this.scene, this.camera);
+      this.onAfterRender?.();
+    }
   }
 
   public onDesktopStageCancelled(id: number): void {
@@ -2854,6 +2861,7 @@ export class KuroCatEngine3D {
     this.lastFrameMs = nowMs;
     this.update(dt);
     this.renderer.render(this.scene, this.camera);
+    this.onAfterRender?.();
 
     if (this.rafId !== frameId) return;
 

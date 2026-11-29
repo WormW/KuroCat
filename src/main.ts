@@ -2,7 +2,7 @@ import './style.css';
 import type { PadPoint } from './trackpad';
 import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { emit, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   DEFAULT_TAIL_KEY_IDS,
@@ -157,6 +157,8 @@ let volumeSliderDragging = false;
 let altOverride = false;
 let lastKnownLockState: boolean | null = null;
 let syncWin7OverlayFn: ((focusMenu?: boolean) => void) | null = null;
+let presentWin7FrameFn: ((fromAfterRender?: boolean) => void) | null = null;
+let resetWin7FrameCacheFn: (() => void) | null = null;
 let tailPickerOpen = false;
 let tailPickerLoading = false;
 let tailPickerSaving = false;
@@ -580,7 +582,6 @@ function wants3DNow(): boolean {
     settings.renderMode !== '2d' &&
     settings.catBreed !== 'dafeiyu' &&
     !tailPickerOpen &&
-    !isWin7Ulw &&
     !webgl3dUnavailable
   );
 }
@@ -642,6 +643,7 @@ function activateRenderEngine(): void {
       engine.resize();
       engine.start();
       active3d = false;
+      resetWin7FrameCacheFn?.();
       if (treatModeActive) {
         suppressTreatEndSync = true;
         engine.startTreatMode(treatActiveFlavor);
@@ -676,6 +678,7 @@ function activateRenderEngine(): void {
       engine3d.resize();
       engine3d.start();
       active3d = true;
+      resetWin7FrameCacheFn?.();
       if (treatModeActive) {
         suppressTreatEndSync = true;
         engine3d.startTreatMode(treatActiveFlavor);
@@ -708,17 +711,28 @@ function activateRenderEngine(): void {
         };
         engine3d.onInteractionSync = syncPetInteractionToLive;
         engine3d.onTreatUpdate = (st) => handleTreatEngineUpdate('3d', st);
+        engine3d.onAfterRender = () => presentWin7FrameFn?.(true);
         activateRenderEngine();
       })
       .catch((err) => {
         console.warn('3D WebGL unavailable, keeping 2D mode:', err);
         webgl3dUnavailable = true;
+        if (isWin7Ulw) {
+          document.documentElement.classList.add('win7-webgl-unavailable');
+          try {
+            window.localStorage.setItem('kurocat_win7_webgl_unavailable', '1');
+          } catch {
+            // ignore storage errors
+          }
+          void emit('kuro-win7-webgl-unavailable', true).catch(() => {});
+        }
         active3d = false;
         replaceCanvas3d();
         canvas3d.classList.add('hidden');
         canvas.classList.remove('hidden');
         engine.resize();
         engine.start();
+        resetWin7FrameCacheFn?.();
       })
       .finally(() => {
         loading3dPromise = null;
@@ -1858,6 +1872,9 @@ async function bootstrap(): Promise<void> {
     lastKbKeyHover = overKey;
     canvas.classList.toggle('kb-key-hover', overKey);
     canvas3d.classList.toggle('kb-key-hover', overKey);
+    if (isWin7Ulw) {
+      void invoke('win7_set_over_key', { over: overKey }).catch(() => {});
+    }
   };
 
   const hitTestClickableKey = (
@@ -2115,14 +2132,14 @@ async function bootstrap(): Promise<void> {
     window.setTimeout(() => {
       if (treatModeActive || tailPickerOpen || nativeDragActive || dragInFlight) return;
       if (settings.clickThroughLocked && !altOverride) return;
-      if (performance.now() - lastVirtualKeyDownAt < 380) return;
+      if (!isWin7Ulw && performance.now() - lastVirtualKeyDownAt < 380) return;
       const keyHit = hitTestClickableKey(cx, cy, altOverride);
       if (keyHit) {
         pressVirtualKey(keyHit, 110);
         return;
       }
       fireCatTap(cx, cy);
-    }, 32);
+    }, isWin7Ulw ? 0 : 32);
   });
 
   await listen<boolean>('kuro-native-drag', (ev) => {
@@ -2271,10 +2288,19 @@ async function bootstrap(): Promise<void> {
         lastTreatClientY = cy;
         getActiveTreatEngine().setTreatPointer(cx, cy, treatPointerDown);
       }
-      syncKeyboardHoverCursor(hitTestClickableKey(cx, cy, altOverride) !== null);
+      if (isWin7Ulw && tailPickerOpen) {
+        const tailHit = engine.hitTestKeyAtClientPoint(cx, cy);
+        engine.setTailPickerHover(tailHit ? tailHit.id : null);
+        syncKeyboardHoverCursor(Boolean(tailHit));
+      } else {
+        syncKeyboardHoverCursor(hitTestClickableKey(cx, cy, altOverride) !== null);
+      }
     } else {
       lastPointerClientX = -1;
       lastPointerClientY = -1;
+      if (isWin7Ulw && tailPickerOpen) {
+        engine.setTailPickerHover(null);
+      }
       syncKeyboardHoverCursor(false);
     }
     if (active3d && engine3d) engine3d.onWindowCursor(c.relX, c.relY, c.overCat);
@@ -2953,22 +2979,50 @@ async function bootstrap(): Promise<void> {
   });
 
   // On Windows 7/8 (where Microsoft WebView2 does not support DirectComposition alpha),
-  // stream the live 2D Canvas RGBA pixels via zero-copy binary IPC to a native Win32
+  // stream the live 2D Canvas or 3D WebGL RGBA pixels via zero-copy binary IPC to a native Win32
   // UpdateLayeredWindow(ULW_ALPHA) presenter window for true 256-level per-pixel anti-aliased
   // transparency (zero white box, zero jagged edges) on both Aero and Win7 Basic desktops.
   try {
     const useWin7Ulw = await invoke<boolean>('is_win7_ulw_mode');
     if (useWin7Ulw) {
       isWin7Ulw = true;
+      try {
+        if (webgl3dUnavailable) {
+          window.localStorage.setItem('kurocat_win7_webgl_unavailable', '1');
+        } else {
+          window.localStorage.removeItem('kurocat_win7_webgl_unavailable');
+        }
+      } catch {
+        // ignore storage errors
+      }
+      if (webgl3dUnavailable) {
+        document.documentElement.classList.add('win7-webgl-unavailable');
+        void emit('kuro-win7-webgl-unavailable', true).catch(() => {});
+      }
       applyPetOpacity(settings.opacity);
       activateRenderEngine();
       document.documentElement.classList.add('win7-ulw-mode');
       const petCtx = canvas.getContext('2d');
+      let stagingCanvas: HTMLCanvasElement | null = null;
+      let stagingCtx: CanvasRenderingContext2D | null = null;
       let win7Visible = true;
       let frameBusy = false;
       let lastPresentMs = 0;
       let lastFrameKey = '';
       let lastOverlayKey = '';
+
+      const ensure3dStagingCtx = (w: number, h: number): CanvasRenderingContext2D | null => {
+        if (!stagingCanvas) {
+          stagingCanvas = document.createElement('canvas');
+          stagingCtx = stagingCanvas.getContext('2d', { willReadFrequently: true });
+        }
+        if (!stagingCtx) return null;
+        if (stagingCanvas.width !== w || stagingCanvas.height !== h) {
+          stagingCanvas.width = w;
+          stagingCanvas.height = h;
+        }
+        return stagingCtx;
+      };
 
       const syncWin7Overlay = (focusMenu = false) => {
         const dpr = Math.max(window.devicePixelRatio || 1, 1);
@@ -3048,22 +3102,88 @@ async function bootstrap(): Promise<void> {
       await listen('kuro-win7-close-menu', () => {
         closeContextMenu();
       });
+      await listen('kuro-win7-dblclick', () => {
+        handleCanvasDblClick();
+      });
+      await listen<{ clientX?: number; clientY?: number; pressed?: boolean }>(
+        'kuro-win7-treat-pointer',
+        (ev) => {
+          if (!treatModeActive) return;
+          const cx = Number(ev.payload?.clientX);
+          const cy = Number(ev.payload?.clientY);
+          const pressed = Boolean(ev.payload?.pressed);
+          treatPointerDown = pressed;
+          lastTreatDomMoveAt = performance.now();
+          if (Number.isFinite(cx) && Number.isFinite(cy)) {
+            lastTreatClientX = cx;
+            lastTreatClientY = cy;
+          }
+          getActiveTreatEngine().setTreatPointer(lastTreatClientX, lastTreatClientY, pressed);
+        },
+      );
+      await listen('kuro-win7-treat-cancel', () => {
+        if (treatModeActive) {
+          cleanupTreatModeDesktop(true);
+        }
+      });
+      await listen<{ clientX?: number; clientY?: number }>('kuro-win7-tail-picker-click', (ev) => {
+        if (!tailPickerOpen) return;
+        const cx = Number(ev.payload?.clientX);
+        const cy = Number(ev.payload?.clientY);
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+        const hit = engine.hitTestKeyAtClientPoint(cx, cy);
+        if (hit) {
+          toggleTailKeyId(hit.id);
+        }
+      });
+      await listen('kuro-win7-close-tail-picker', () => {
+        if (tailPickerOpen && !tailPickerSaving) {
+          closeTailPicker();
+        }
+      });
       await listen<boolean>('kuro-win7-visibility', (ev) => {
         win7Visible = Boolean(ev.payload);
         if (win7Visible) {
           lastFrameKey = '';
+          lastPresentMs = 0;
+          presentWin7FrameFn?.(false);
         }
       });
 
-      const presentWin7Frame = () => {
-        if (!win7Visible || frameBusy || !petCtx) return;
+      const presentWin7Frame = (fromAfterRender = false) => {
+        if (!win7Visible || frameBusy) return;
         const now = performance.now();
         if (now - lastPresentMs < 28) return;
-        const w = canvas.width;
-        const h = canvas.height;
-        if (w < 8 || h < 8) return;
 
-        const imgData = petCtx.getImageData(0, 0, w, h);
+        let imgData: ImageData | null = null;
+        let w = 0;
+        let h = 0;
+
+        if (active3d && engine3d) {
+          if (!fromAfterRender) {
+            // Re-render once inside the same call stack so preserveDrawingBuffer=false WebGL
+            // backbuffer is guaranteed populated when stagingCtx.drawImage() reads it.
+            engine3d.renderSnapshot();
+            return;
+          }
+          if (canvas3d.width < 8 || canvas3d.height < 8) return;
+          const dpr = Math.max(window.devicePixelRatio || 1, 1);
+          w = Math.max(1, Math.round(window.innerWidth * dpr));
+          h = Math.max(1, Math.round(window.innerHeight * dpr));
+          if (w < 8 || h < 8) return;
+          const sCtx = ensure3dStagingCtx(w, h);
+          if (!sCtx) return;
+          sCtx.clearRect(0, 0, w, h);
+          sCtx.drawImage(canvas3d, 0, 0, w, h);
+          imgData = sCtx.getImageData(0, 0, w, h);
+        } else {
+          if (!petCtx) return;
+          w = canvas.width;
+          h = canvas.height;
+          if (w < 8 || h < 8) return;
+          imgData = petCtx.getImageData(0, 0, w, h);
+        }
+
         const u32 = new Uint32Array(
           imgData.data.buffer,
           imgData.data.byteOffset,
@@ -3093,9 +3213,17 @@ async function bootstrap(): Promise<void> {
         });
       };
 
-      engine.onAfterRender = presentWin7Frame;
+      presentWin7FrameFn = presentWin7Frame;
+      resetWin7FrameCacheFn = () => {
+        lastFrameKey = '';
+        lastPresentMs = 0;
+      };
+      engine.onAfterRender = () => presentWin7Frame(true);
+      if (engine3d) {
+        engine3d.onAfterRender = () => presentWin7Frame(true);
+      }
       // Kick initial presentation immediately & keep overlay bounds in sync if toast/menu resizes
-      setTimeout(presentWin7Frame, 30);
+      setTimeout(() => presentWin7Frame(false), 30);
       setInterval(() => syncWin7Overlay(false), 200);
     }
   } catch {
