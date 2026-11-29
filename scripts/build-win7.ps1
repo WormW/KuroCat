@@ -92,10 +92,55 @@ function Invoke-VsCmd {
     return $output
 }
 
-function Ensure-GithubZipTool {
+function Expand-ArchiveFile {
+    param(
+        [string]$ArchivePath,
+        [string]$DestDir
+    )
+    $ext = [System.IO.Path]::GetExtension($ArchivePath).ToLowerInvariant()
+    if ($ext -eq ".zip") {
+        Expand-Archive -Path $ArchivePath -DestinationPath $DestDir -Force
+        return
+    }
+    if ($ext -eq ".7z") {
+        $sevenZip = $null
+        $cmd = Get-Command "7z" -ErrorAction SilentlyContinue
+        if ($cmd) {
+            $sevenZip = $cmd.Source
+        } else {
+            foreach ($candidate in @(
+                (Join-Path $env:ProgramFiles "7-Zip\7z.exe"),
+                (Join-Path ${env:ProgramFiles(x86)} "7-Zip\7z.exe")
+            )) {
+                if ($candidate -and (Test-Path $candidate)) {
+                    $sevenZip = $candidate
+                    break
+                }
+            }
+        }
+        if ($sevenZip) {
+            $out = & $sevenZip x "-o$DestDir" -y $ArchivePath 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "7z extraction failed (exit $LASTEXITCODE) for $ArchivePath`n$($out | Out-String)"
+            }
+            return
+        }
+        $tar = Get-Command "tar.exe" -ErrorAction SilentlyContinue
+        if ($tar) {
+            $out = & $tar.Source -xf $ArchivePath -C $DestDir 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                return
+            }
+        }
+        throw "Cannot extract '$ArchivePath': 7z.exe not found (install 7-Zip or pass -VcLtlLib / -YyThunksObj explicitly)."
+    }
+    throw "Unsupported archive format '$ext' for $ArchivePath"
+}
+
+function Ensure-GithubArchiveTool {
     param(
         [string]$Repo,
-        [string]$AssetPattern,
+        [string[]]$AssetPatterns,
         [string]$DestDir
     )
     $marker = Join-Path $DestDir ".extracted"
@@ -112,15 +157,20 @@ function Ensure-GithubZipTool {
     }
     Write-Host "Fetching latest release metadata for $Repo ..." -ForegroundColor Cyan
     $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
-    $asset = $rel.assets | Where-Object { $_.name -like $AssetPattern } | Select-Object -First 1
-    if (-not $asset) {
-        throw "No release asset matching '$AssetPattern' found in $Repo ($($rel.tag_name))."
+    $asset = $null
+    foreach ($pat in $AssetPatterns) {
+        $asset = $rel.assets | Where-Object { $_.name -like $pat } | Select-Object -First 1
+        if ($asset) { break }
     }
-    $zipPath = Join-Path $DestDir $asset.name
+    if (-not $asset) {
+        $names = ($rel.assets | ForEach-Object { $_.name }) -join ", "
+        throw "No release asset matching [$($AssetPatterns -join ', ')] found in $Repo ($($rel.tag_name)). Available: $names"
+    }
+    $archivePath = Join-Path $DestDir $asset.name
     Write-Host "Downloading $($asset.name) ($($rel.tag_name)) ..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers $headers
-    Expand-Archive -Path $zipPath -DestinationPath $DestDir -Force
-    Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archivePath -Headers $headers
+    Expand-ArchiveFile -ArchivePath $archivePath -DestDir $DestDir
+    Remove-Item -Force $archivePath -ErrorAction SilentlyContinue
     Set-Content -Path $marker -Value $rel.tag_name
 }
 
@@ -133,9 +183,10 @@ function Resolve-YyThunksObj {
         return (Resolve-Path $YyThunksObj).Path
     }
     $dir = Join-Path $ResolvedCache "yy-thunks"
-    Ensure-GithubZipTool -Repo "Chuyu-Team/YY-Thunks" -AssetPattern "*Objs*.zip" -DestDir $dir
+    Ensure-GithubArchiveTool -Repo "Chuyu-Team/YY-Thunks" -AssetPatterns @("*Objs*.zip", "*Objs*.7z") -DestDir $dir
+    $archRegex = if ($TargetArch -eq "x64") { "[\\/]x64[\\/]" } else { "[\\/](x86|Win32)[\\/]" }
     $candidates = Get-ChildItem -Path $dir -Recurse -File -Filter "YY_Thunks_for_Win7.obj" |
-        Where-Object { $_.FullName -match "[\\/]$TargetArch[\\/]" }
+        Where-Object { $_.FullName -match $archRegex }
     $obj = $candidates | Select-Object -First 1
     if (-not $obj) {
         throw "YY_Thunks_for_Win7.obj for $TargetArch not found inside $dir"
@@ -152,17 +203,22 @@ function Resolve-VcLtlLib {
         return (Resolve-Path $VcLtlLib).Path
     }
     $dir = Join-Path $ResolvedCache "vc-ltl"
-    Ensure-GithubZipTool -Repo "Chuyu-Team/VC-LTL5" -AssetPattern "*Binary*.zip" -DestDir $dir
-    $archFolder = if ($TargetArch -eq "x64") { "x64" } else { "Win32" }
-    # Prefer Windows 7 (6.1.7600.0) target platform, falling back to Vista (6.0.6000.0)
+    Ensure-GithubArchiveTool -Repo "Chuyu-Team/VC-LTL5" -AssetPatterns @("*Binary*.7z", "*Binary*.zip", "*VC-LTL*.7z") -DestDir $dir
+    $archFolders = if ($TargetArch -eq "x64") { @("x64") } else { @("Win32", "x86") }
+    # Prefer Windows 7 (6.1.*) or Vista/Win7 baseline (6.0.*) lib directory containing .lib files
     $allLibs = Get-ChildItem -Path $dir -Recurse -Directory |
-        Where-Object { $_.Name -eq $archFolder -and $_.FullName -match "TargetPlatform[\\/]6\.(1|0)" }
+        Where-Object {
+            ($archFolders -contains $_.Name) -and
+            ($_.FullName -match "TargetPlatform[\\/]6\.(1|0)") -and
+            ($null -ne (Get-ChildItem -Path $_.FullName -Filter "*.lib" -File -ErrorAction SilentlyContinue | Select-Object -First 1))
+        }
     $preferred = $allLibs | Where-Object { $_.FullName -match "6\.1\." } | Select-Object -First 1
     if (-not $preferred) {
         $preferred = $allLibs | Select-Object -First 1
     }
     if (-not $preferred) {
-        throw "VC-LTL TargetPlatform 6.1/6.0 lib directory for $archFolder not found inside $dir"
+        $sampleDirs = (Get-ChildItem -Path $dir -Recurse -Directory -Depth 4 | Select-Object -First 30 -ExpandProperty FullName) -join "`n  "
+        throw "VC-LTL TargetPlatform 6.1/6.0 lib directory for [$($archFolders -join '/')] not found inside $dir.`nFound directories:`n  $sampleDirs"
     }
     return $preferred.FullName
 }
@@ -198,6 +254,7 @@ function Assert-Win7PeCompatibility {
         "^api-ms-win-crt-.*\.dll$",
         "^api-ms-win-core-winrt.*\.dll$",
         "^api-ms-win-core-synch-l1-2-0\.dll$",
+        "^api-ms-win-core-path-l1-1-0\.dll$",
         "^ext-ms-win-.*\.dll$"
     )
     $badDlls = @()
@@ -209,6 +266,13 @@ function Assert-Win7PeCompatibility {
         }
     }
     if ($badDlls.Count -gt 0) {
+        Write-Host "  Offending DLL import sections:" -ForegroundColor Red
+        foreach ($badDll in ($badDlls | Select-Object -Unique)) {
+            $esc = [regex]::Escape($badDll)
+            if ($importsOut -match "(?ims)^(\s{2,4}$esc\r?\n.*?)(?=^\s{2,4}[A-Za-z0-9_.\-]+\.dll\r?$|\r?\n\s*Summary\b|\z)") {
+                Write-Host $Matches[1] -ForegroundColor DarkRed
+            }
+        }
         throw "PE audit failed: forbidden Win8+/UCRT DLL imports found: $($badDlls -join ', ')"
     }
 
@@ -232,6 +296,11 @@ function Assert-Win7PeCompatibility {
         }
     }
     if ($badSymbols.Count -gt 0) {
+        Write-Host "  Offending symbol matches:" -ForegroundColor Red
+        foreach ($sym in $badSymbols) {
+            $lines = ($importsOut -split "`r?`n") | Where-Object { $_ -match "\b$([regex]::Escape($sym))\b" }
+            foreach ($l in $lines) { Write-Host "    $l" -ForegroundColor DarkRed }
+        }
         throw "PE audit failed: forbidden Win8+ API imports found (un-thunked): $($badSymbols -join ', ')"
     }
 
