@@ -31,6 +31,7 @@ param(
     [string]$YyThunksObj = "",
     [string]$VcLtlLib = "",
     [string]$WebView2Dir = "",
+    [switch]$RequireWebView2,
     [switch]$SkipFrontend,
     [switch]$SkipPeAudit
 )
@@ -92,6 +93,22 @@ function Invoke-VsCmd {
     return $output
 }
 
+function Find-SevenZip {
+    $cmd = Get-Command "7z" -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    foreach ($candidate in @(
+        (Join-Path $env:ProgramFiles "7-Zip\7z.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "7-Zip\7z.exe")
+    )) {
+        if ($candidate -and (Test-Path $candidate)) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
 function Expand-ArchiveFile {
     param(
         [string]$ArchivePath,
@@ -103,21 +120,7 @@ function Expand-ArchiveFile {
         return
     }
     if ($ext -eq ".7z") {
-        $sevenZip = $null
-        $cmd = Get-Command "7z" -ErrorAction SilentlyContinue
-        if ($cmd) {
-            $sevenZip = $cmd.Source
-        } else {
-            foreach ($candidate in @(
-                (Join-Path $env:ProgramFiles "7-Zip\7z.exe"),
-                (Join-Path ${env:ProgramFiles(x86)} "7-Zip\7z.exe")
-            )) {
-                if ($candidate -and (Test-Path $candidate)) {
-                    $sevenZip = $candidate
-                    break
-                }
-            }
-        }
+        $sevenZip = Find-SevenZip
         if ($sevenZip) {
             $out = & $sevenZip x "-o$DestDir" -y $ArchivePath 2>&1
             if ($LASTEXITCODE -ne 0) {
@@ -370,7 +373,7 @@ function Build-Win7Arch {
     $exeHash = (Get-FileHash -Path $exeAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "  Output EXE: $exeAssetPath (SHA-256: $exeHash)" -ForegroundColor Green
 
-    # 2) Optional full portable zip bundling WebView2 Fixed Version 109
+    # 2) Full portable zip bundling WebView2 Fixed Version 109 (when -WebView2Dir is provided)
     $wv2Path = $WebView2Dir
     if (-not [string]::IsNullOrWhiteSpace($wv2Path) -and (Test-Path (Join-Path $wv2Path $TargetArch))) {
         $wv2Path = Join-Path $wv2Path $TargetArch
@@ -383,6 +386,9 @@ function Build-Win7Arch {
         New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
         Copy-Item -Path $builtExe -Destination (Join-Path $stageDir "KuroCat.exe") -Force
         Copy-Item -Path $wv2Path -Destination (Join-Path $stageDir "WebView2Runtime") -Recurse -Force
+        if (-not (Test-Path (Join-Path $stageDir "WebView2Runtime\msedgewebview2.exe"))) {
+            throw "Staged WebView2Runtime is missing msedgewebview2.exe under $stageDir\WebView2Runtime"
+        }
 
         $readmeText = @"
 KuroCat v$Version - Windows 7 SP1 ($TargetArch) Portable Edition
@@ -402,9 +408,26 @@ KuroCat v$Version - Windows 7 SP1 ($TargetArch) Portable Edition
         if (Test-Path $zipAssetPath) {
             Remove-Item -Force $zipAssetPath
         }
-        Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipAssetPath -CompressionLevel Optimal
+        $sevenZip = Find-SevenZip
+        if ($sevenZip) {
+            Push-Location $stageDir
+            try {
+                $zipOut = & $sevenZip a -tzip -mx=5 $zipAssetPath * 2>&1
+                if ($LASTEXITCODE -ne 0) {
+                    throw "7z archive creation failed (exit $LASTEXITCODE):`n$($zipOut | Out-String)"
+                }
+            } finally {
+                Pop-Location
+            }
+        } else {
+            Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipAssetPath -CompressionLevel Optimal
+        }
+        Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+        $zipSizeMb = [math]::Round((Get-Item $zipAssetPath).Length / 1MB, 2)
         $zipHash = (Get-FileHash -Path $zipAssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        Write-Host "  Output ZIP: $zipAssetPath (SHA-256: $zipHash)" -ForegroundColor Green
+        Write-Host "  Output ZIP: $zipAssetPath ($zipSizeMb MB, SHA-256: $zipHash)" -ForegroundColor Green
+    } elseif ($RequireWebView2) {
+        throw "Portable WebView2 bundle requested (-RequireWebView2), but -WebView2Dir '$WebView2Dir' does not contain msedgewebview2.exe."
     } else {
         Write-Host "  Note: -WebView2Dir not provided (or missing msedgewebview2.exe); skipped portable ZIP." -ForegroundColor DarkYellow
     }

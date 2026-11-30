@@ -119,36 +119,132 @@ jobs:
             .win7-cache/vc-ltl
           key: win7-compat-tools-v1
 
+      - name: Cache WebView2 109 Fixed Version (${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: .win7-cache/wv2-${{ matrix.arch }}
+          key: win7-wv2-109.0.1518.78-${{ matrix.arch }}-v1
+
       - name: Install dependencies
         run: npm ci
 
-      - name: Prepare optional WebView2 109 Fixed Version bundle
+      - name: Prepare WebView2 109 Fixed Version bundle (${{ matrix.arch }})
         shell: pwsh
         env:
           WV2_URL_X64: ${{ vars.WIN7_WEBVIEW2_X64_CAB_URL }}
           WV2_URL_X86: ${{ vars.WIN7_WEBVIEW2_X86_CAB_URL }}
         run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
           $arch = "${{ matrix.arch }}"
-          $url = if ($arch -eq "x64") { $env:WV2_URL_X64 } else { $env:WV2_URL_X86 }
-          if (-not $url) {
-            Write-Host "No WIN7_WEBVIEW2_${arch}_CAB_URL variable configured; building standalone Win7 executable (portable ZIP skipped)."
-            exit 0
-          }
+          $wv2Version = "109.0.1518.78"
+          $customUrl = if ($arch -eq "x64") { $env:WV2_URL_X64 } else { $env:WV2_URL_X86 }
           $wv2Root = Join-Path (Get-Location) ".win7-cache\wv2-$arch"
-          New-Item -ItemType Directory -Force -Path $wv2Root | Out-Null
-          $pkg = Join-Path $wv2Root "wv2.pkg"
-          Invoke-WebRequest -Uri $url -OutFile $pkg
-          if ($url -match "\.zip(\?|$)") {
-            Expand-Archive -Path $pkg -DestinationPath $wv2Root -Force
-          } else {
-            & expand.exe "$pkg" -F:* "$wv2Root" | Out-Null
+          $markerFile = Join-Path $wv2Root ".source-url"
+
+          $candidates = @()
+          if (-not [string]::IsNullOrWhiteSpace($customUrl)) {
+            $candidates += $customUrl.Trim()
           }
-          Remove-Item -Force $pkg -ErrorAction SilentlyContinue
-          $exe = Get-ChildItem -Path $wv2Root -Recurse -File -Filter "msedgewebview2.exe" | Select-Object -First 1
-          if ($exe) {
-            "WV2_DIR=$($exe.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            Write-Host "Prepared WebView2 109 runtime at $($exe.DirectoryName)"
+          $candidates += "https://github.com/westinyang/WebView2RuntimeArchive/releases/download/$wv2Version/Microsoft.WebView2.FixedVersionRuntime.$wv2Version.$arch.cab"
+          $candidates += "https://api.nuget.org/v3-flatcontainer/webview2.runtime.$arch/$wv2Version/webview2.runtime.$arch.$wv2Version.nupkg"
+
+          $exe = $null
+          if (Test-Path $wv2Root) {
+            $cacheValid = $true
+            if (-not [string]::IsNullOrWhiteSpace($customUrl)) {
+              $savedUrl = if (Test-Path $markerFile) { (Get-Content $markerFile -Raw).Trim() } else { "" }
+              if ($savedUrl -ne $customUrl.Trim()) {
+                $cacheValid = $false
+              }
+            }
+            if ($cacheValid) {
+              $cachedExe = Get-ChildItem -Path $wv2Root -Recurse -File -Filter "msedgewebview2.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($cachedExe -and (Test-Path (Join-Path $cachedExe.DirectoryName "msedge.dll"))) {
+                $exe = $cachedExe
+                Write-Host "Reusing cached WebView2 109 runtime at $($exe.DirectoryName)"
+              }
+            }
           }
+
+          if (-not $exe) {
+            $sevenZip = $null
+            $sevenZipCmd = Get-Command "7z" -ErrorAction SilentlyContinue
+            if ($sevenZipCmd) {
+              $sevenZip = $sevenZipCmd.Source
+            } else {
+              foreach ($c in @(
+                (Join-Path $env:ProgramFiles "7-Zip\7z.exe"),
+                (Join-Path ${env:ProgramFiles(x86)} "7-Zip\7z.exe")
+              )) {
+                if ($c -and (Test-Path $c)) { $sevenZip = $c; break }
+              }
+            }
+
+            $errors = @()
+            foreach ($url in $candidates) {
+              try {
+                Write-Host "Downloading WebView2 $wv2Version ($arch) from $url ..."
+                if (Test-Path $wv2Root) {
+                  Remove-Item -Recurse -Force $wv2Root
+                }
+                New-Item -ItemType Directory -Force -Path $wv2Root | Out-Null
+
+                $ext = if ($url -match "\.(zip|nupkg)(\?|$)") { ".zip" } elseif ($url -match "\.7z(\?|$)") { ".7z" } else { ".cab" }
+                $pkg = Join-Path $wv2Root "wv2$ext"
+                & curl.exe -fsSL --retry 3 --retry-delay 3 -o $pkg $url
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $pkg)) {
+                  throw "curl.exe failed with exit code $LASTEXITCODE"
+                }
+
+                if ($sevenZip) {
+                  & $sevenZip x "-o$wv2Root" -y $pkg | Out-Null
+                  if ($LASTEXITCODE -ne 0) {
+                    throw "7z extraction failed with exit code $LASTEXITCODE"
+                  }
+                } elseif ($ext -eq ".zip") {
+                  Expand-Archive -Path $pkg -DestinationPath $wv2Root -Force
+                } else {
+                  & expand.exe "$pkg" -F:* "$wv2Root" | Out-Null
+                  if ($LASTEXITCODE -ne 0) {
+                    throw "expand.exe failed with exit code $LASTEXITCODE"
+                  }
+                }
+                Remove-Item -Force $pkg -ErrorAction SilentlyContinue
+
+                $foundExe = Get-ChildItem -Path $wv2Root -Recurse -File -Filter "msedgewebview2.exe" | Select-Object -First 1
+                if (-not $foundExe -or -not (Test-Path (Join-Path $foundExe.DirectoryName "msedge.dll"))) {
+                  throw "Extracted archive does not contain msedgewebview2.exe + msedge.dll"
+                }
+
+                Set-Content -Path $markerFile -Value $url -Encoding UTF8
+                $exe = $foundExe
+                break
+              } catch {
+                $errors += "$url -> $($_.Exception.Message)"
+                Write-Warning "Failed to prepare WebView2 from ${url}: $($_.Exception.Message)"
+              }
+            }
+
+            if (-not $exe) {
+              $errText = $errors -join "`n"
+              throw "Unable to obtain WebView2 $wv2Version ($arch) from any source:`n$errText"
+            }
+          }
+
+          $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+          $prodVer = $exe.VersionInfo.ProductVersion
+          $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "none" }
+          Write-Host "Verified WebView2 runtime: version=$prodVer, signature=$($sig.Status), signer=$subject"
+          if ($sig.Status -ne "Valid" -or ($subject -notlike "*Microsoft*")) {
+            throw "WebView2 Authenticode check failed for $($exe.FullName): Status=$($sig.Status), Signer=$subject"
+          }
+          if ([string]::IsNullOrWhiteSpace($customUrl) -and ($prodVer -notlike "109.*")) {
+            throw "Expected WebView2 109.x for Windows 7 compatibility, got $prodVer"
+          }
+
+          "WV2_DIR=$($exe.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Prepared WebView2 109 runtime at $($exe.DirectoryName)"
 
       - name: Build, PE-audit & package Win7 (${{ matrix.arch }})
         shell: pwsh
@@ -164,20 +260,32 @@ jobs:
             }
           }
           $ver = $tag.TrimStart('v', 'V')
-          $argsList = @("-File", "scripts/build-win7.ps1", "-Arch", "${{ matrix.arch }}", "-Version", $ver, "-OutDir", ".")
-          if ($env:WV2_DIR) {
-            $argsList += @("-WebView2Dir", $env:WV2_DIR)
-          }
+          $argsList = @(
+            "-File", "scripts/build-win7.ps1",
+            "-Arch", "${{ matrix.arch }}",
+            "-Version", $ver,
+            "-OutDir", ".",
+            "-WebView2Dir", $env:WV2_DIR,
+            "-RequireWebView2"
+          )
           & pwsh @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem -File "KuroCat-*-win7-${{ matrix.arch }}*" | Format-Table Name, @{Name='MB';Expression={[math]::Round($_.Length/1MB,2)}} -AutoSize
 
-      - name: Upload Win7 artifacts
+      - name: Upload Win7 standalone executable (no WebView2)
         uses: actions/upload-artifact@v4
         with:
-          name: kurocat-win7-${{ matrix.arch }}
-          path: |
-            KuroCat-*-win7-${{ matrix.arch }}.exe
-            KuroCat-*-win7-${{ matrix.arch }}-portable.zip
+          name: kurocat-win7-${{ matrix.arch }}-standalone
+          path: KuroCat-*-win7-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+      - name: Upload Win7 portable bundle (with WebView2 109)
+        uses: actions/upload-artifact@v4
+        with:
+          name: kurocat-win7-${{ matrix.arch }}-portable-webview2
+          path: KuroCat-*-win7-${{ matrix.arch }}-portable.zip
+          compression-level: 0
+          if-no-files-found: error
 
       - name: Publish Win7 assets to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
